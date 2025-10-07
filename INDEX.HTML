@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Space Dodger — мини игра</title>
+<style>
+  :root{
+    --bg:#0b1020;
+    --panel:#0f1724aa;
+    --accent:#7ce7ff;
+    --danger:#ff6b6b;
+    --glass: rgba(255,255,255,0.04);
+  }
+  html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Arial;}
+  body{
+    background: radial-gradient(ellipse at 20% 10%, #081126 0%, var(--bg) 40%), #02030a;
+    display:flex;align-items:center;justify-content:center;padding:20px;
+    color:#e6f3ff;
+  }
+  .wrap{
+    width:900px; max-width:96vw;
+    display:grid;grid-template-columns: 1fr 320px; gap:18px;
+  }
+  canvas{
+    width:100%; height:600px; background:linear-gradient(#021024,#04102a);
+    border-radius:12px; display:block; box-shadow: 0 10px 30px rgba(2,8,20,0.7);
+  }
+  .panel{
+    background:var(--panel); padding:16px; border-radius:12px; color:#dff7ff;
+    box-shadow: 0 6px 18px rgba(2,8,20,0.6);
+  }
+  .title{font-size:20px;margin:0 0 8px 0}
+  .stat{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--glass)}
+  .btn{display:inline-block;padding:10px 14px;border-radius:10px;background:linear-gradient(180deg,var(--accent),#4fb8d9);
+    color:#012;border:none;font-weight:600;cursor:pointer;margin-top:12px}
+  .small{font-size:13px;color:#bfeffb}
+  .hint{margin-top:12px;font-size:13px;color:#b0dfe8}
+  .controls{margin-top:10px;display:flex;gap:8px;flex-wrap:wrap}
+  .control-pill{background:rgba(255,255,255,0.03);padding:6px 10px;border-radius:8px;font-size:13px}
+  footer{margin-top:12px;font-size:12px;color:#9fcfe0}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div>
+    <canvas id="game" width="900" height="600"></canvas>
+  </div>
+
+  <aside class="panel">
+    <h3 class="title">Space Dodger</h3>
+    <div class="stat"><div>Счёт</div><div id="score">0</div></div>
+    <div class="stat"><div>Лучший</div><div id="best">0</div></div>
+    <div class="stat"><div>Скорость</div><div id="speed">1.0x</div></div>
+
+    <div class="controls">
+      <button id="btnStart" class="btn">Старт</button>
+      <button id="btnPause" class="btn" style="background:linear-gradient(180deg,#ffd89b,#ffb86b)">Пауза</button>
+    </div>
+
+    <p class="hint">Управление: ← → или A / D. Пробел — пауза/рестарт. Уклоняйся от астероидов, собирай очки.</p>
+
+    <div style="margin-top:12px">
+      <div class="small">Советы:</div>
+      <ul style="padding-left:18px;margin:6px 0 0 0">
+        <li>Держись по центру при большом трафике.</li>
+        <li>Скорость растёт каждые 15 секунд.</li>
+        <li>Нажми "Старт" чтобы начать заново после поражения.</li>
+      </ul>
+    </div>
+
+    <footer>Made with ♥ — копируй и меняй код!</footer>
+  </aside>
+</div>
+
+<script>
+/*
+  Space Dodger — всё в одном файле.
+  Простая физика: игрок — треугольник; астероиды — круги.
+  Логика: таймер порождает астероиды, скорость растёт, collision detection — circle vs triangle approx.
+*/
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d', {alpha:false});
+const W = canvas.width, H = canvas.height;
+
+let scoreEl = document.getElementById('score');
+let bestEl = document.getElementById('best');
+let speedEl = document.getElementById('speed');
+let btnStart = document.getElementById('btnStart');
+let btnPause = document.getElementById('btnPause');
+
+let keys = {};
+let lastTime = 0;
+let elapsed = 0;
+let spawnTimer = 0;
+let spawnInterval = 900; // ms
+let gameSpeed = 1;
+let running = false;
+let paused = false;
+
+let player;
+let asteroids = [];
+let score = 0;
+let best = Number(localStorage.getItem('spacedodger_best')||0);
+
+// Player factory
+function createPlayer(){
+  return {
+    x: W/2,
+    y: H - 80,
+    w: 22,
+    h: 28,
+    vx: 0,
+    speed: 380, // px/s
+    alive: true
+  }
+}
+
+// Asteroid factory
+function createAsteroid(){
+  const r = 12 + Math.random()*26;
+  const x = Math.random()*(W - 2*r) + r;
+  const y = -r;
+  const vx = (Math.random()-0.5)*120; // slight horizontal drift
+  const vy = 100 + Math.random()*140 + gameSpeed*40;
+  const rot = Math.random()*Math.PI*2;
+  return {x,y,vx,vy,r,rot};
+}
+
+// Init
+function reset(){
+  player = createPlayer();
+  asteroids = [];
+  score = 0;
+  gameSpeed = 1;
+  spawnInterval = 900;
+  running = true;
+  paused = false;
+  lastTime = performance.now();
+  spawnTimer = 0;
+  elapsed = 0;
+  updateUI();
+}
+
+// Input
+window.addEventListener('keydown', e=>{
+  if (e.code === 'Space'){ // pause/restart
+    if (!running) reset();
+    paused = !paused;
+    btnPause.textContent = paused ? 'Возобновить' : 'Пауза';
+    e.preventDefault();
+  }
+  keys[e.code] = true;
+});
+window.addEventListener('keyup', e=>{
+  keys[e.code] = false;
+});
+
+// Collision: approximate triangle as circle with small radius for simplicity
+function circleCollidesTriangle(cx,cy,cr, tri){
+  // quick check to player's bounding circle
+  const px = tri.x;
+  const py = tri.y - tri.h*0.3; // apex area
+  const dx = cx - px;
+  const dy = cy - py;
+  const dist2 = dx*dx + dy*dy;
+  const approxR = Math.max(tri.w, tri.h) * 0.8;
+  return dist2 <= (cr + approxR)*(cr + approxR);
+}
+
+function update(dt){
+  if (!running || paused) return;
+  elapsed += dt;
+  spawnTimer += dt*1000;
+
+  // Increase difficulty slowly
+  if (Math.floor(elapsed/15) + 1 > gameSpeed){
+    gameSpeed = Math.floor(elapsed/15) + 1;
+    spawnInterval = Math.max(380, 900 - (gameSpeed-1)*120);
+  }
+
+  // Player movement
+  let move = 0;
+  if (keys['ArrowLeft'] || keys['KeyA']) move -= 1;
+  if (keys['ArrowRight'] || keys['KeyD']) move += 1;
+  player.vx = move * player.speed * gameSpeed;
+  player.x += player.vx * dt;
+
+  // clamp
+  if (player.x < 20) player.x = 20;
+  if (player.x > W-20) player.x = W-20;
+
+  // spawn asteroids
+  if (spawnTimer >= spawnInterval){
+    spawnTimer = 0;
+    // spawn 1..2 asteroids, sometimes cluster
+    const count = Math.random() < 0.2 ? 2 : 1;
+    for (let i=0;i<count;i++) asteroids.push(createAsteroid());
+  }
+
+  // update asteroids
+  for (let i = asteroids.length-1; i>=0; i--){
+    const a = asteroids[i];
+    a.x += a.vx * dt * gameSpeed;
+    a.y += a.vy * dt * gameSpeed;
+    a.rot += 0.8*dt;
+    // remove if offscreen bottom
+    if (a.y - a.r > H + 40 || a.x < -100 || a.x > W + 100) {
+      asteroids.splice(i,1);
+      // increment score for dodged asteroids
+      score += 1;
+      if (score % 5 === 0) score += Math.floor(gameSpeed/1); // small bonus each set
+      updateUI();
+    } else {
+      // collision check
+      if (player.alive && circleCollidesTriangle(a.x,a.y,a.r,player)){
+        player.alive = false;
+        running = false;
+        if (score > best){ best = score; localStorage.setItem('spacedodger_best', best); }
+        updateUI();
+      }
+    }
+  }
+}
+
+function drawShip(px,py,w,h){
+  ctx.save();
+  ctx.translate(px,py);
+  // glow
+  ctx.beginPath();
+  ctx.ellipse(0,6,w*0.9,6,0,0,Math.PI*2);
+  ctx.fillStyle = 'rgba(124,231,255,0.06)';
+  ctx.fill();
+
+  // ship body (triangle)
+  ctx.beginPath();
+  ctx.moveTo(0,-h/2);
+  ctx.lineTo(-w/2, h/2);
+  ctx.lineTo(w/2, h/2);
+  ctx.closePath();
+  ctx.fillStyle = player.alive ? 'linear-gradient' : '#444';
+  // manual gradient
+  const grad = ctx.createLinearGradient(0,-h/2,0,h/2);
+  grad.addColorStop(0, '#9ff4ff');
+  grad.addColorStop(1, '#39a3bf');
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // cockpit
+  ctx.beginPath();
+  ctx.ellipse(0,0, w*0.28, h*0.22, 0, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(2,8,20,0.75)';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawAsteroid(a){
+  ctx.save();
+  ctx.translate(a.x,a.y);
+  ctx.rotate(a.rot);
+  // body
+  ctx.beginPath();
+  ctx.arc(0,0,a.r,0,Math.PI*2);
+  ctx.fillStyle = '#7b6f6a';
+  ctx.fill();
+  // craters (simple)
+  ctx.beginPath();
+  ctx.arc(-a.r*0.28, -a.r*0.18, a.r*0.28, 0, Math.PI*2);
+  ctx.fillStyle = '#655a56';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(a.r*0.2, a.r*0.18, a.r*0.18, 0, Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function render(){
+  // background stars faint
+  ctx.fillStyle = '#021024';
+  ctx.fillRect(0,0,W,H);
+
+  // faint star field (parallax by time)
+  const t = performance.now()/1000;
+  for (let i=0;i<45;i++){
+    const sx = (i*73 + Math.sin(t*0.2 + i)*40) % W;
+    const sy = (i*47 + Math.cos(t*0.13 + i)*60) % H;
+    const s = (i%3)+0.5;
+    ctx.fillStyle = 'rgba(180,230,255,0.03)';
+    ctx.fillRect(sx,sy,s,s);
+  }
+
+  // asteroids
+  for (const a of asteroids) drawAsteroid(a);
+
+  // player
+  drawShip(player.x, player.y, player.w, player.h);
+
+  // HUD overlay
+  ctx.fillStyle = 'rgba(2,8,20,0.35)';
+  ctx.fillRect(10,10,160,56);
+  ctx.fillStyle = '#cff8ff';
+  ctx.font = '16px Inter, system-ui, Arial';
+  ctx.fillText('Счёт: ' + score, 20, 34);
+  ctx.fillText('Скорость: ' + gameSpeed.toFixed(1) + 'x', 20, 54);
+
+  if (!running){
+    ctx.save();
+    ctx.fillStyle = 'rgba(2,6,14,0.66)';
+    ctx.fillRect(0, H/2 - 70, W, 140);
+    ctx.fillStyle = '#fff';
+    ctx.font = '48px Inter, Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText(player.alive ? 'Пауза' : 'Игра окончена', W/2, H/2 - 6);
+    ctx.font = '20px Inter, Arial';
+    ctx.fillText(player.alive ? 'Нажми Пробел чтобы продолжить' : 'Нажми Старт, чтобы сыграть снова', W/2, H/2 + 30);
+    ctx.restore();
+  }
+}
+
+function loop(now){
+  const dt = Math.min(0.05, (now - lastTime)/1000);
+  lastTime = now;
+  if (running && !paused) update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+function updateUI(){
+  scoreEl.textContent = score;
+  bestEl.textContent = best;
+  speedEl.textContent = gameSpeed.toFixed(1) + 'x';
+  btnStart.textContent = running ? 'Рестарт' : 'Старт';
+}
+
+btnStart.addEventListener('click', ()=> reset());
+btnPause.addEventListener('click', ()=>{
+  if (!running) return;
+  paused = !paused;
+  btnPause.textContent = paused ? 'Возобновить' : 'Пауза';
+});
+
+reset();
+requestAnimationFrame(loop);
+
+</script>
+</body>
+</html>
